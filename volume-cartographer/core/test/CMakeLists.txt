@@ -75,6 +75,9 @@ vc_add_test(NAME test_omp_thread_point_collection)
 # destructor held the pool mutex around request_stop() (#1686).
 vc_add_test(NAME test_thread_pool_lifecycle)
 
+# Of the threads library, not of VC code: see the test.
+vc_add_test(NAME test_shared_mutex_first_use LIBS doctest::doctest)
+
 vc_add_test(NAME test_surface_area_units)
 
 

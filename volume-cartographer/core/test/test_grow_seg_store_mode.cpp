@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 #include <filesystem>
 #include <fstream>
+#include "vc/core/util/GridStore.hpp"
 #include "vc/core/util/QuadSurface.hpp"
 #include "vc/tracer/Tracer.hpp"
 #include "vc/core/util/NormalGridVolume.hpp"
@@ -551,6 +552,83 @@ TEST_CASE("Inpaint keeps its fill when only support scoring meets a failed range
     fs::remove_all(dir, ignored);
 }
 #endif
+
+TEST_CASE("A failed normal-grid read keeps the patch of the generation before it, beside the target")
+{
+    // A streamed store with every slice on disk except one, whose host does not
+    // exist. The patch reaches that slice some generations after the seed.
+    const char* tool = std::getenv("VC_GROW_SEG_FROM_SEED_BIN");
+    REQUIRE(tool);
+    const fs::path dir = fs::temp_directory_path() / ("vc-grow-read-failure-" + util::newUuid());
+    writeSheets(dir, {64});
+    const std::string url = "http://store.invalid/ng";
+    const fs::path grids = vcr::zarr::decodedCachePath(dir / "cache", url);
+    for (const char* plane : {"xy", "xz", "yz"}) {
+        fs::create_directories(grids / plane);
+        for (int slice = -128; slice <= 256; slice += 4) {  // the solver also looks outside
+            vc::core::util::GridStore grid(cv::Rect(0, 0, 128, 128), 32);
+            if (plane[1] == 'z') {
+                std::vector<cv::Point> line;  // the sheet, where the slice crosses it
+                for (int x = 0; x < 128; x += 4) line.push_back({x, 64});
+                grid.add(line);
+            }
+            char name[16];
+            std::snprintf(name, sizeof(name), "%06d.grid", slice);
+            grid.save((grids / plane / name).string());
+        }
+    }
+    std::ofstream(grids / "metadata.json") << R"({"sparse-volume": 4, "spiral-step": 4.0})";
+    REQUIRE(vc::core::util::writeNormalGridsRemoteMarker(grids, url));
+
+    // Runs the tool into a new <out>/grown and returns its exit status.
+    const auto grow = [&](const fs::path& out, int snapshots) {
+        fs::create_directories(out);
+        std::ofstream(dir / "params.json") << nlohmann::json{{"generations", 12}, {"step_size", 4}, {"thread_limit", 1}, {"min_area_cm", 0},
+                                                             {"normal_grid_path", grids.string()}, {"snapshot-interval", snapshots}}.dump();
+        std::string command = std::string("\"") + tool + "\" --volume \"" + (dir / "volume.zarr").string() + "\" --params \"" +
+            (dir / "params.json").string() + "\" --rng-seed 1 --seed 64 64 64 --target-dir \"" + (out / "grown").string() +
+            "\" --segment-name grown > \"" + (out / "log.txt").string() + "\" 2>&1";
+#ifdef _WIN32
+        command = "\"" + command + "\"";  // cmd.exe drops the first and the last quote
+#endif
+        return std::system(command.c_str());
+    };
+    const auto bytes = [](const fs::path& file) {
+        std::stringstream content;
+        content << std::ifstream(file, std::ios::binary).rdbuf();
+        return content.str();
+    };
+
+    const std::pair<std::string, bool> cases[] = {{"000092", true}, {"000076", true}, {"000064", false}};
+    for (const auto& [slice, kept] : cases) {
+        INFO("missing slice " << slice);
+        const fs::path missing = grids / "xz" / (slice + ".grid");
+        const fs::path out = dir / slice;
+        fs::rename(missing, dir / "kept.grid");
+        CHECK(grow(out / "failed", 0) != 0);  // still an error, and nothing under the target's name
+        CHECK_FALSE(fs::exists(out / "failed" / "grown"));
+        if (kept) CHECK(grow(out / "snapshots", 1) != 0);
+        fs::rename(dir / "kept.grid", missing);
+
+        std::vector<fs::path> copies;
+        for (const auto& entry : fs::directory_iterator(out / "failed"))
+            if (entry.is_directory()) copies.push_back(entry.path());
+        REQUIRE(copies.size() == (kept ? 1 : 0));  // the seed's own slice fails before a generation is complete
+        if (!kept) continue;
+        CHECK(copies[0].filename().string().starts_with("grown.tracing-"));
+        const auto meta = nlohmann::json::parse(bytes(copies[0] / "meta.json"));
+        CHECK(meta.at("stop_reason") == "read_failures");
+        // The bytes of the last snapshot a run with snapshots takes before the same failure.
+        const fs::path snapshot = out / "snapshots" / "grown";
+        CHECK(nlohmann::json::parse(bytes(snapshot / "meta.json")).at("max_gen") == meta.at("max_gen"));
+        for (const char* file : {"x.tif", "y.tif", "z.tif", "generations.tif"}) {
+            CHECK(!bytes(copies[0] / file).empty());
+            CHECK(bytes(copies[0] / file) == bytes(snapshot / file));
+        }
+    }
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
 
 TEST_CASE("Coarse Inpaint leaves unsolved off-lattice exclusions masked")
 {

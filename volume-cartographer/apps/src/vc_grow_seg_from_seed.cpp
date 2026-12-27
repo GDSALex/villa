@@ -1543,17 +1543,22 @@ static int run_main(int argc, char *argv[])
     // directory beside it, and a result the area cutoff rejects leaves it untouched.
     const bool target_preexisting = !store && !seg_dir.empty() && std::filesystem::exists(seg_dir);
     std::filesystem::path staging_dir;
-    if (target_preexisting && params.value("snapshot-interval", 0) > 0) {
+    auto claim_staging = [&] {
         std::filesystem::path base = seg_dir.lexically_normal();
         if (base.filename().empty()) {
             base = base.parent_path();
         }
         // Claim a new directory so siblings and other runs' snapshots are never overwritten or removed.
         std::random_device rd;
+        std::filesystem::path dir;
         do {
-            staging_dir = base;
-            staging_dir += ".tracing-" + std::to_string(rd());
-        } while (!std::filesystem::create_directory(staging_dir));
+            dir = base;
+            dir += ".tracing-" + std::to_string(rd());
+        } while (!std::filesystem::create_directory(dir));
+        return dir;
+    };
+    if (target_preexisting && params.value("snapshot-interval", 0) > 0) {
+        staging_dir = claim_staging();
         std::cout << "snapshots go to " << staging_dir << " until the trace is accepted" << std::endl;
     }
     auto remove_staging = [&] {
@@ -1576,6 +1581,22 @@ static int run_main(int argc, char *argv[])
                   << e.what() << std::endl;
         if (!staging_dir.empty()) {
             std::cerr << "snapshots of the failed trace are in " << staging_dir.string() << std::endl;
+        }
+        // The patch that lacks normals is lost, not what it was before: keep that beside the
+        // target, never in its place.
+        const auto* read_error = dynamic_cast<const NormalGridReadError*>(&e);
+        if (read_error && read_error->before_failure && !seg_dir.empty()) {
+            std::filesystem::path dir;
+            try {
+                dir = claim_staging();
+                read_error->before_failure->saveAsNew(dir, true);
+                std::cerr << "the patch at generation " << read_error->before_failure->meta["max_gen"]
+                          << ", before the failed read, is in " << dir.string() << " (--resume continues it)" << std::endl;
+            } catch (const std::exception& save_error) {
+                std::cerr << "the patch before the failed read could not be saved: " << save_error.what() << std::endl;
+                std::error_code ec;
+                if (!dir.empty()) std::filesystem::remove_all(dir, ec);
+            }
         }
         return EXIT_FAILURE;
     }

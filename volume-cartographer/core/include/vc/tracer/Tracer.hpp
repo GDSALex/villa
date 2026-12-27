@@ -4,11 +4,23 @@
 #include "vc/core/PointCollections.hpp"
 #include <nlohmann/json.hpp>
 
+#include <memory>
+#include <stdexcept>
+
 namespace vcr { class Array; }
 namespace vcr::zarr { struct LevelPlacement; }
 class SurfaceQuerySet;
 
 QuadSurface *grow_surf_from_surfs(QuadSurface *seed, const std::vector<QuadSurface*> &surfs_v, const nlohmann::json &params, float voxelsize = 1.0);
+// Thrown by tracer() when normal-grid reads failed: the patch it was growing
+// lacks normal constraints, so it is not returned.
+struct NormalGridReadError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+    // The patch as it was before the generation in which a read failed, or null
+    // if this run had not completed one.
+    std::shared_ptr<QuadSurface> before_failure;
+};
+
 // Grows a surface in `volume`, a uint8 CT level opened with
 // Volume::sourceOpenOptions() (the tracer samples it point by point from the
 // shared memory cache those carry); coordinates are that level's voxels.

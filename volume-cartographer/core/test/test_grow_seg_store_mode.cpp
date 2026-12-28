@@ -653,6 +653,48 @@ TEST_CASE("A snapshot that another program keeps open does not end the trace")
     fs::remove_all(dir, ignored);
 }
 
+TEST_CASE("A finished surface that cannot be saved in its directory is saved beside it")
+{
+    const char* tool = std::getenv("VC_GROW_SEG_FROM_SEED_BIN");
+    REQUIRE(tool);
+    const fs::path dir = fs::temp_directory_path() / ("vc-grow-beside-" + util::newUuid());
+    writeSheets(dir, {64});
+    std::ofstream(dir / "params.json") << nlohmann::json{
+        {"generations", 6}, {"snapshot-interval", 2}, {"thread_limit", 1}, {"min_area_cm", 0}}.dump();
+    const auto grow = [&](const std::string& name) {
+        std::string command = std::string("\"") + tool + "\" --volume \"" + (dir / "volume.zarr").string() +
+            "\" --params \"" + (dir / "params.json").string() + "\" --rng-seed 1 --seed 64 64 64 --target-dir \"" +
+            (dir / name).string() + "\" --segment-name grown > \"" + (dir / (name + ".log")).string() + "\" 2>&1";
+#ifdef _WIN32
+        command = '"' + command + '"';  // cmd takes the first and the last quote away
+#endif
+        return std::system(command.c_str());
+    };
+    REQUIRE(grow("free") == 0);
+
+    // No system replaces a directory with a file.
+    fs::create_directories(dir / "taken" / "x.tif");
+    std::ofstream(dir / "taken" / "notes.txt") << "mine";
+    CHECK(grow("taken") != 0);
+    std::vector<fs::path> beside;
+    for (const auto& entry : fs::directory_iterator(dir))
+        if (entry.path().filename().string().starts_with("taken.tracing-")) beside.push_back(entry.path());
+    REQUIRE(beside.size() == 1);  // and not the snapshots, which this surface replaces
+    std::stringstream log;
+    log << std::ifstream(dir / "taken.log").rdbuf();
+    INFO(log.str());
+    CHECK(log.str().find("the finished surface is in " + beside.front().string()) != std::string::npos);
+    const auto expected = load_quad_from_tifxyz(dir / "free"), saved = load_quad_from_tifxyz(beside.front());
+    REQUIRE(saved->rawPointsPtr()->size() == expected->rawPointsPtr()->size());
+    CHECK(cv::norm(*saved->rawPointsPtr(), *expected->rawPointsPtr(), cv::NORM_INF) == 0);
+    CHECK(saved->meta.at("max_gen") == expected->meta.at("max_gen"));
+    CHECK(fs::is_directory(dir / "taken" / "x.tif"));
+    CHECK(fs::file_size(dir / "taken" / "notes.txt") == 4);
+    CHECK(!fs::exists(dir / "taken" / "meta.json"));
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
 TEST_CASE("A masked generation survives rewind without limiting later growth")
 {
     const fs::path dir = fs::temp_directory_path() / ("vc-grow-rewind-" + util::newUuid());

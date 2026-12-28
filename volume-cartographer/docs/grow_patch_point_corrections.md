@@ -40,3 +40,4 @@ When a correction solves a position at a masked vertex, the saved surface keeps 
 - `--surface` - the stored surface from which to resume processing (correct & grow)
 - `--correct` - pass the json with the correction points to apply them
 - `--resume` - tifxyz mode only: the tifxyz directory to resume from
+- `--target-dir` - tifxyz mode: if the finished surface cannot be saved there (on Windows, because another program has kept one of its files open for a minute), it is saved in a new `<directory>.tracing-<number>` beside it, and the tool says where and exits with an error

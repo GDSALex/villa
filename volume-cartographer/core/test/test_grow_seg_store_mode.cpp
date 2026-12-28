@@ -27,9 +27,12 @@
 #include <opencv2/core.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <map>
 #include <regex>
 #include <sstream>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -576,6 +579,76 @@ TEST_CASE("Coarse Inpaint leaves unsolved off-lattice exclusions masked")
         CHECK(result->channel("growth_exclusions").at<uint8_t>(hole) == 255);
         CHECK(result->pointsForStorage()(hole) == original);
     }
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+TEST_CASE("A snapshot that another program keeps open does not end the trace")
+{
+    const fs::path dir = fs::temp_directory_path() / ("vc-grow-open-snapshot-" + util::newUuid());
+    writeSheets(dir, {64});
+    vcr::zarr::OpenOptions options;
+    options.memoryCache = std::make_shared<vcr::MemoryCache>(16 * 1024 * 1024);
+    const auto volume = vcr::zarr::openPyramidLevel((dir / "volume.zarr").string(), 0, options);
+    const auto grow = [&](int generations) {
+        const nlohmann::json params{{"generations", generations}, {"snapshot-interval", 2}, {"step_size", 4},
+                                    {"rng_seed", 1}, {"thread_limit", 1}, {"min_area_cm", 0}};
+        return std::unique_ptr<QuadSurface>(
+            tracer(*volume.array, 1.f, {64, 64, 64}, params, 1.f, nullptr, dir / "grown"));
+    };
+    const auto snapshot = [&] {
+        std::map<std::string, std::string> files;
+        for (const auto& entry : fs::directory_iterator(dir / "grown")) {
+            if (!entry.is_regular_file()) continue;
+            std::stringstream content;
+            content << std::ifstream(entry.path(), std::ios::binary).rdbuf();
+            files[entry.path().filename().string()] = content.str();
+        }
+        return files;
+    };
+    const auto generation = [&] { return nlohmann::json::parse(snapshot().at("meta.json")).at("max_gen").get<int>(); };
+
+    REQUIRE(grow(8));
+    REQUIRE(generation() == 6);
+    const auto old = snapshot();
+    for (const char* name : {"x.tif", "meta.json"}) {  // among the first files to be replaced, and the last one
+        INFO(name << " is open");
+        const std::ifstream reader(dir / "grown" / name, std::ios::binary);
+        std::unique_ptr<QuadSurface> traced;
+        REQUIRE_NOTHROW(traced = grow(4));
+        REQUIRE(traced);
+#ifdef _WIN32
+        CHECK(snapshot() == old);  // Windows does not replace an open file: all of the old snapshot is still there
+#else
+        CHECK(generation() == 2);
+#endif
+    }
+
+    // It waits for a file that is open only for a moment.
+    std::ifstream reader(dir / "grown" / "x.tif", std::ios::binary);
+    std::thread closer([&] {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        reader.close();
+    });
+    std::unique_ptr<QuadSurface> waited;
+    CHECK_NOTHROW(waited = grow(4));
+    closer.join();
+    REQUIRE(waited);
+    CHECK(generation() == 2);
+
+    // Any other save can use the same wait: it says once which file it waits for, and gives up in time.
+    std::vector<std::string> told;
+    reader.open(dir / "grown" / "z.tif", std::ios::binary);
+    const auto busy = save_when_closed(dir / "grown", std::chrono::milliseconds(300), [&] { waited->save(dir / "grown", true); },
+                                       [&](const fs::path& file) { told.push_back(file.filename().string()); });
+    reader.close();
+#ifdef _WIN32
+    CHECK(busy.filename() == "z.tif");
+    CHECK(told == std::vector<std::string>{"z.tif"});
+#else
+    CHECK(busy.empty());
+    CHECK(told.empty());
+#endif
     std::error_code ignored;
     fs::remove_all(dir, ignored);
 }

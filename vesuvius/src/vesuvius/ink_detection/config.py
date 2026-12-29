@@ -404,6 +404,27 @@ class FlatZWindowJitterConfig:
 
 
 @dataclass(frozen=True)
+class FlatXYWindowJitterConfig:
+    """Draw every flat training window at a random in-plane offset from its grid origin."""
+
+    enabled: bool = False
+    probability: float = 1.0
+
+    @classmethod
+    def from_mapping(cls, value: Any) -> "FlatXYWindowJitterConfig":
+        authored = {} if value is None else value
+        if not isinstance(authored, Mapping):
+            raise TypeError("flat_xy_window_jitter must be an object or null")
+        result = cls(
+            enabled=bool(authored.get("enabled", False)),
+            probability=float(authored.get("probability", 1.0)),
+        )
+        if not 0.0 <= result.probability <= 1.0:
+            raise ValueError("flat_xy_window_jitter.probability must be in [0, 1]")
+        return result
+
+
+@dataclass(frozen=True)
 class PatchFindingConfig:
     overlap: float
     min_labeled_coverage: float
@@ -658,6 +679,7 @@ class InkDataConfig:
     out_dir: Path
     dataloader_workers: int
     seed: int
+    xy_jitter: FlatXYWindowJitterConfig = FlatXYWindowJitterConfig()
 
     @classmethod
     def from_mapping(cls, authored: Mapping[str, Any]) -> "InkDataConfig":
@@ -765,6 +787,9 @@ class InkDataConfig:
             dataloader_workers=int(authored.get("dataloader_workers", 8)),
             # TrainingConfig requires seed instead of defaulting it.
             seed=int(authored.get("seed", 0)),
+            xy_jitter=FlatXYWindowJitterConfig.from_mapping(
+                authored.get("flat_xy_window_jitter")
+            ),
         )
 
     @property

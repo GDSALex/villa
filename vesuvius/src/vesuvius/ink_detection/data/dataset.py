@@ -95,6 +95,37 @@ def flat_z_window_bbox(
     return (z0 + offset, y0, x0, z1 + offset, y1, x1), offset
 
 
+def flat_xy_window_bbox(
+    bbox_zyx: tuple[int, int, int, int, int, int],
+    *,
+    config: InkDataConfig,
+    do_augmentations: bool,
+    is_validation: bool,
+) -> tuple[int, int, int, int, int, int]:
+    """Move a training window off the fixed grid it was discovered on.
+
+    Patch discovery puts every window on multiples of the stride, so without this the
+    network sees each surface through the same few framings for the whole run and can
+    learn the labels by position. The window moves back by less than one stride, which
+    makes every position of the surface equally likely and still covers the grid cell
+    whose supervised pixels made it a patch.
+    """
+    jitter = config.xy_jitter
+    if (
+        not jitter.enabled
+        or not do_augmentations
+        or is_validation
+        or random.random() >= jitter.probability
+    ):
+        return bbox_zyx
+    z0, y0, x0, z1, y1, x1 = bbox_zyx
+    # The same stride patch discovery uses, in both axes (it is taken from the height).
+    stride = max(1, int((y1 - y0) * config.patch_finding.overlap))
+    dy = random.randint(0, max(0, min(stride, y1 - y0 - stride + 1) - 1))
+    dx = random.randint(0, max(0, min(stride, x1 - x0 - stride + 1) - 1))
+    return z0, y0 - dy, x0 - dx, z1, y1 - dy, x1 - dx
+
+
 def label_z_window_bbox(bbox_zyx, image_volume, label_volume):
     """Move an image Z window onto the label volume's own mid-plane.
 
@@ -329,8 +360,14 @@ class InkDataset(Dataset):
         return float(label) / factor, float(background) / factor
 
     def _flat_sample(self, patch: Patch) -> dict[str, torch.Tensor]:
-        bbox, _ = flat_z_window_bbox(
+        bbox = flat_xy_window_bbox(
             patch.bbox,
+            config=self.config,
+            do_augmentations=self.do_augmentations,
+            is_validation=patch.is_validation,
+        )
+        bbox, _ = flat_z_window_bbox(
+            bbox,
             config=self.config,
             do_augmentations=self.do_augmentations,
             is_validation=patch.is_validation,

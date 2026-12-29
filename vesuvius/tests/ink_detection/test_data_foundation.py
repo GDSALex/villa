@@ -16,7 +16,11 @@ from vc_reader.reader import create_group
 
 from vesuvius.ink_detection import label_zarr
 from vesuvius.ink_detection.config import InkDataConfig
-from vesuvius.ink_detection.data.dataset import InkDataset, flat_z_window_bbox
+from vesuvius.ink_detection.data.dataset import (
+    InkDataset,
+    flat_xy_window_bbox,
+    flat_z_window_bbox,
+)
 from vesuvius.ink_detection.data.geometry import (
     StoredResolutionIndex,
     filter_support_bands,
@@ -681,6 +685,84 @@ def test_flat_jitter_and_dataset_sample_are_self_contained(tmp_path, monkeypatch
     assert tuple(sample["image"].shape) == (1, 3, 2, 2)
     assert not bool(sample["is_unlabeled"])
     assert torch.count_nonzero(sample["supervision_mask"][:, :, 0, 0]) == 0
+
+
+@pytest.mark.parametrize("overlap", [0.25, 0.5, 0.75])
+def test_flat_xy_jitter_reaches_every_offset_and_keeps_the_supervised_cell(
+    tmp_path, overlap
+):
+    size = 32
+    config = _config(
+        tmp_path,
+        patch_size=[3, size, size],
+        patch_overlap=overlap,
+        flat_xy_window_jitter={"enabled": True},
+    )
+    stride = int(size * overlap)
+    bbox = (0, 96, 64, 3, 96 + size, 64 + size)
+    random.seed(0)
+    drawn = [
+        flat_xy_window_bbox(
+            bbox, config=config, do_augmentations=True, is_validation=False
+        )
+        for _ in range(4000)
+    ]
+    # Every offset of a stride is drawn, unless the window would leave the grid cell
+    # whose supervised pixels made it a patch.
+    reach = min(stride, size - stride + 1)
+    assert {96 - box[1] for box in drawn} == set(range(reach))
+    assert {64 - box[2] for box in drawn} == set(range(reach))
+    for z0, y0, x0, z1, y1, x1 in drawn:
+        assert (z0, z1, y1 - y0, x1 - x0) == (0, 3, size, size)
+        assert y0 <= 96 and 96 + stride <= y1
+        assert x0 <= 64 and 64 + stride <= x1
+
+
+def test_flat_xy_jitter_is_off_by_default_and_outside_training(tmp_path):
+    bbox = (0, 8, 8, 3, 10, 10)
+    enabled = _config(tmp_path, flat_xy_window_jitter={"enabled": True})
+    for config, augment, validation in (
+        (_config(tmp_path), True, False),
+        (enabled, False, False),
+        (enabled, True, True),
+    ):
+        assert (
+            flat_xy_window_bbox(
+                bbox,
+                config=config,
+                do_augmentations=augment,
+                is_validation=validation,
+            )
+            == bbox
+        )
+    with pytest.raises(ValueError, match="probability"):
+        _config(tmp_path, flat_xy_window_jitter={"probability": 2})
+
+
+def test_flat_xy_jitter_moves_image_and_labels_together(tmp_path, monkeypatch):
+    config = _config(
+        tmp_path,
+        patch_size=[3, 4, 4],
+        augmentation_preset="none",
+        flat_xy_window_jitter={"enabled": True},
+    )
+    values = np.arange(3 * 12 * 12, dtype=np.uint16).reshape(3, 12, 12)
+    for name in ("image", "labels", "supervision"):
+        _write_pyramid(tmp_path / f"{name}.zarr", (values % 251).astype(np.uint8))
+    segment = replace(
+        _segment(config, tmp_path, image_volume=tmp_path / "image.zarr"),
+        inklabels=tmp_path / "labels.zarr",
+        supervision_mask=tmp_path / "supervision.zarr",
+    )
+    patch = Patch(segment=segment, bbox=(0, 4, 4, 3, 8, 8))
+    dataset = InkDataset(config, do_augmentations=True, patches=[patch])
+    dataset.augmentations = None
+    offsets = iter([1, 0])
+    monkeypatch.setattr(random, "randint", lambda low, high: next(offsets))
+    sample = dataset[0]
+    expected = torch.from_numpy((values[:, 3:7, 4:8] % 251).astype(np.float32))
+    for name in ("image", "inklabels", "supervision_mask"):
+        assert torch.equal(sample[name][0], expected), name
 
 
 def _sampled(origin, step, size):

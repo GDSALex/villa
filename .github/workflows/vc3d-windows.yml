@@ -86,6 +86,14 @@ jobs:
         # These dependencies are not included in the pinned prebuilt bundle.
         run: pacman -S --needed --noconfirm mingw-w64-ucrt-x86_64-concurrentqueue mingw-w64-ucrt-x86_64-blosc2
 
+      - name: Update the MinGW threads library
+        # The bundle has winpthreads 14.0.0.r179, where threads that take a new std::shared_mutex at
+        # the same moment all get in (fixed in r757) and every lock and thread_local access goes
+        # through the kernel (fixed in r426). Drop this once the bundle has r757 or later.
+        run: >-
+          pacman -U --needed --noconfirm
+          https://mirror.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-{libwinpthread,winpthreads}-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst
+
       - name: Configure
         run: >-
           cmake --preset ci-windows-mingw
@@ -100,6 +108,11 @@ jobs:
           cmake --preset ci-windows-mingw -DVC_USE_SCCACHE=ON -DSCCACHE_PROGRAM="${SCCACHE_PATH}" -DVC_TESTING=ON
           ninja -C build/ci-windows-mingw test_unified_browser_dialog test_fiber_trace3d
           ctest --test-dir build/ci-windows-mingw --no-tests=error --output-on-failure -R '^(unified_browser_dialog|test_fiber_trace3d)$'
+
+      - name: Test the threads library
+        run: |
+          ninja -C build/ci-windows-mingw test_shared_mutex_first_use
+          ctest --test-dir build/ci-windows-mingw --no-tests=error --output-on-failure -R '^test_shared_mutex_first_use$'
 
       - uses: actions/setup-python@v5
         with:

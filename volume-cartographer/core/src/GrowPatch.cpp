@@ -2307,6 +2307,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                                 float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path,
                                 const nlohmann::json& meta_params, const PointCollections& corrections,
                                 const cv::Mat* allowed_growth_mask, uint64_t& normal_read_failures,
+                                std::shared_ptr<QuadSurface>& before_failure,
                                 const vcr::zarr::LevelPlacement& ctPlacement)
 {
     if (volume.itemsize() != 1)
@@ -3040,7 +3041,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     int resume_pad_y = 0;
     int resume_pad_x = 0;
 
-    auto create_surface_from_state = [&, &f_timer = *timer]() {
+    auto create_surface_from_state = [&, &f_timer = *timer](bool vis_losses = true) {
         trace_data.seed_anchor.verify();
         cv::Rect used_area_safe = used_area;
         used_area_safe.x -= 2;
@@ -3054,7 +3055,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         surf->setDpi(voxelsize > 0 ? float(25400.0 / voxelsize) : 0.f);
         surf->setChannel("generations", generations_crop.clone());
 
-        if (params.value("vis_losses", false)) {
+        if (vis_losses && params.value("vis_losses", false)) {
             cv::Mat_<float> loss_dist(generations_crop.size(), 0.0f);
             cv::Mat_<float> loss_straight(generations_crop.size(), 0.0f);
             cv::Mat_<float> loss_normal(generations_crop.size(), 0.0f);
@@ -3786,6 +3787,17 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     const cv::Rect growth_bounds(2, 2, w - 4, h - 4);
     bool reported_grid_edge = false;
 
+    // The patch at the end of the last generation known to have every normal it
+    // asked for. A failed read is counted before the reader answers, and the
+    // threads of a generation have joined when it ends.
+    struct {
+        cv::Rect area;
+        cv::Mat_<cv::Vec3d> points;
+        cv::Mat_<uint16_t> generations;
+        int generation = 0;
+    } complete;
+    const int generation_at_start = generation;
+
     std::cout << "lets start fringe: " << fringe.size() << std::endl;
 
     while (!fringe.empty()) {
@@ -3806,6 +3818,10 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                       << "; the patch will not be saved" << std::endl;
             stop_reason = "read_failures";
             break;
+        }
+        if (ngv && generation - 1 > generation_at_start) {
+            const cv::Rect saved(used_area.x - 2, used_area.y - 2, used_area.width + 4, used_area.height + 4);
+            complete = {used_area, trace_params.dpoints(saved).clone(), generations(saved).clone(), generation - 1};
         }
         if (time_limit_s > 0.0) {
             // Generations get slower as the patch grows, so the slowest of the last four is a cheap estimate
@@ -4330,6 +4346,20 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     if (stop_reason == "running")
         stop_reason = "fringe_empty";
 
+    if (normal_grid_read_failures()) {
+        // tracer() refuses this patch, but not what it was before the failure.
+        if (complete.generation) {
+            const cv::Rect saved(complete.area.x - 2, complete.area.y - 2, complete.area.width + 4, complete.area.height + 4);
+            complete.points.copyTo(trace_params.dpoints(saved));
+            complete.generations.copyTo(generations(saved));
+            used_area = complete.area;
+            generation = complete.generation;
+            stop_reason = "read_failures";
+            before_failure.reset(create_surface_from_state(false));
+        }
+        return nullptr;
+    }
+
     checkDirectionReads();
     QuadSurface* surf = create_surface_from_state();
     timer.reset();
@@ -4367,16 +4397,20 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
                     const cv::Mat* allowed_growth_mask, const vcr::zarr::LevelPlacement& ctPlacement)
 {
     uint64_t normal_read_failures = 0;
+    std::shared_ptr<QuadSurface> before_failure;
     QuadSurface* surf = tracer_body(volume, scale, origin, params, voxelsize, resume_surf, tgt_path, meta_params,
-                                    corrections, allowed_growth_mask, normal_read_failures, ctPlacement);
+                                    corrections, allowed_growth_mask, normal_read_failures, before_failure, ctPlacement);
     // A slice read a part at a time that could not be read (nor read whole)
     // answered with no paths: its normals are missing, not absent. Callers
-    // save what tracer returns, so such a patch is not returned at all.
+    // save what tracer returns, so such a patch is not returned at all. What it
+    // was before the failure goes with the error.
     if (normal_read_failures) {
         delete surf;
-        throw std::runtime_error("normal grid reads failed " + std::to_string(normal_read_failures) +
-                                 " time(s) (see the messages above); the patch would be missing normal "
-                                 "constraints, so it is not saved");
+        NormalGridReadError error("normal grid reads failed " + std::to_string(normal_read_failures) +
+                                  " time(s) (see the messages above); the patch would be missing normal "
+                                  "constraints, so it is not saved");
+        error.before_failure = std::move(before_failure);
+        throw error;
     }
     return surf;
 }

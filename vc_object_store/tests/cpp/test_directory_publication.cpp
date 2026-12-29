@@ -25,6 +25,16 @@ int main() try
     vcr::files::publishDirectory(source,target,true);
     require(get(target/"new")=="updated"&&get(target/"sibling")=="retain"&&
         get(target/"nested"/"child")=="retain","overwrite directory merge semantics changed");
+    // Recovery restores all it can although one file cannot be replaced (here a directory is in
+    // its place), and a later recovery restores that one too.
+    const auto live=temp.path/"live",journal=live/".vc-save-rollback";
+    fs::create_directories(journal);
+    for(const char* name:{"a","b","c","d","e","f","g"}){put(journal/name,"old");put(live/name,"new");}
+    put(journal/".ready","ready");fs::remove(live/"b");fs::create_directory(live/"b");put(live/"b"/"file","busy");
+    mustFail([&]{vcr::files::recoverDirectory(live);});
+    for(const char* name:{"a","c","d","e","f","g"})require(get(live/name)=="old","recovery stopped at a file it could not replace");
+    fs::remove_all(live/"b");vcr::files::recoverDirectory(live);
+    require(get(live/"b")=="old"&&!fs::exists(journal),"second recovery did not finish");
     put(temp.path/"file-source","source");put(temp.path/"file-target","target");
     mustFail([&]{vcr::files::publishPath(temp.path/"file-source",temp.path/"file-target",false);});
     require(get(temp.path/"file-target")=="target","no-replace file clobbered target");

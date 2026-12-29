@@ -1,4 +1,8 @@
 #pragma once
+#include <chrono>
+#include <filesystem>
+#include <functional>
+
 #include "vc/core/util/Surface.hpp"
 #include "vc/core/util/QuadSurface.hpp"
 #include "vc/core/PointCollections.hpp"
@@ -31,6 +35,13 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
                     const std::filesystem::path& tgt_path, const nlohmann::json& meta_params,
                     const PointCollections& corrections, const cv::Mat* allowed_growth_mask,
                     const vcr::zarr::LevelPlacement& ctPlacement);
+
+// Runs `save`, which replaces the files of the surface in `dir`. Windows does not replace a file that a program
+// has open: while one is, this tries again for up to `patience`, and returns that file if it is still open then.
+// Returns an empty path once saved. `waiting`, if given, is called once, with the file, when the wait begins.
+std::filesystem::path save_when_closed(const std::filesystem::path& dir, std::chrono::milliseconds patience,
+                                       const std::function<void()>& save,
+                                       const std::function<void(const std::filesystem::path&)>& waiting = {});
 
 // Values of the "inpaint_support" channel that tracer inpaint (resume with
 // "inpaint": true and normal grids) writes: how close each filled cell lies to

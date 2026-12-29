@@ -112,12 +112,20 @@ void recoverDirectory(const std::filesystem::path& destination)
 
     const auto restoreDir = rollback / ".restore";
     std::filesystem::create_directories(restoreDir);
+    // One that cannot be restored now (on Windows, a file that is open) must not keep the
+    // others from it: that would leave files of two generations.
+    std::exception_ptr failed;
     for (const auto& backup : backups) {
-        const auto staged = restoreDir / backup.filename();
-        std::filesystem::copy_file(
-            backup, staged, std::filesystem::copy_options::overwrite_existing);
-        replaceFile(staged, destination / backup.filename());
+        try {
+            const auto staged = restoreDir / backup.filename();
+            std::filesystem::copy_file(
+                backup, staged, std::filesystem::copy_options::overwrite_existing);
+            replaceFile(staged, destination / backup.filename());
+        } catch (...) {
+            if (!failed) failed = std::current_exception();
+        }
     }
+    if (failed) std::rethrow_exception(failed);
     std::filesystem::remove_all(rollback);
 }
 

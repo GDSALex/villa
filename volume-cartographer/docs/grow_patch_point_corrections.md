@@ -34,9 +34,10 @@ When a correction solves a position at a masked vertex, the saved surface keeps 
 
 ### config json for vc_grow_seg_from_seed
 - z_min,z_max - limits z range -> useful to solve a long spiral, can be quite thin (just a few quads)
-- "snapshot-interval" - in tifxyz mode (`--target-dir`) saves snapshot_gen_XXX snapshots at the specified interval; store mode writes no snapshots
+- "snapshot-interval" - in tifxyz mode (`--target-dir`) saves snapshot_gen_XXX snapshots at the specified interval; store mode writes no snapshots. On Windows, a snapshot is skipped, with a message, while another program keeps a file of the previous one open
 
 ### vc_grow_seg_from_seed
 - `--surface` - the stored surface from which to resume processing (correct & grow)
 - `--correct` - pass the json with the correction points to apply them
 - `--resume` - tifxyz mode only: the tifxyz directory to resume from
+- `--target-dir` - tifxyz mode: if the finished surface cannot be saved there (on Windows, because another program has kept one of its files open for a minute), it is saved in a new `<directory>.tracing-<number>` beside it, and the tool says where and exits with an error

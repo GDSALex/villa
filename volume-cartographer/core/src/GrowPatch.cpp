@@ -46,6 +46,14 @@
 #include <mutex>
 #include <array>
 #include <omp.h>  // ensure omp_get_max_threads() is declared
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#include <thread>
+#endif
 
 #include "vc/tracer/Tracer.hpp"
 #include "vc/tracer/SeedAnchor.hpp"
@@ -2195,6 +2203,79 @@ static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters 
     return sqrt(summary.final_cost/summary.num_residual_blocks);
 }
 
+#ifdef _WIN32
+// Whether some program has `file` open. Asks for a filter oplock, which Windows grants only if nobody has. That
+// gets in nobody's way: who wants to open the file meanwhile waits for an instant, and does not get an error.
+static bool in_use(const std::filesystem::path& file)
+{
+    HANDLE handle = ::CreateFileW(file.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    OVERLAPPED request{};
+    request.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    const bool ended = ::DeviceIoControl(handle, FSCTL_REQUEST_FILTER_OPLOCK, nullptr, 0, nullptr, 0, nullptr, &request);
+    const DWORD answer = ended ? ERROR_SUCCESS : ::GetLastError();
+    ::CloseHandle(handle);  // gives the oplock back, and with that the request ends
+    if (answer == ERROR_IO_PENDING) ::WaitForSingleObject(request.hEvent, INFINITE);
+    ::CloseHandle(request.hEvent);
+    if (answer == ERROR_IO_PENDING) return false;
+    if (answer == ERROR_OPLOCK_NOT_GRANTED) return true;
+    // Network drives have no filter oplocks. Opening the file without sharing it works only if nobody has it open.
+    handle = ::CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return ::GetLastError() == ERROR_SHARING_VIOLATION;
+    ::CloseHandle(handle);
+    return false;
+}
+
+// The first file in `dir` that some program has open, or an empty path. Windows does not let a save replace it.
+static std::filesystem::path file_in_use(const std::filesystem::path& dir)
+{
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+        if (entry.is_regular_file(ec) && in_use(entry.path())) return entry.path();
+    return {};
+}
+#endif
+
+std::filesystem::path save_when_closed([[maybe_unused]] const std::filesystem::path& dir,
+                                       [[maybe_unused]] std::chrono::milliseconds patience,
+                                       const std::function<void()>& save,
+                                       [[maybe_unused]] const std::function<void(const std::filesystem::path&)>& waiting)
+{
+#ifdef _WIN32
+    using clock = std::chrono::steady_clock;
+    const auto give_up = clock::now() + patience;
+    auto last_open = clock::now();
+    bool told = !waiting;
+    std::exception_ptr error;
+    for (;; std::this_thread::sleep_for(std::chrono::milliseconds(50))) {
+        auto busy = file_in_use(dir);
+        const bool late = clock::now() >= give_up;
+        if (busy.empty()) {
+            try {
+                save();
+                return {};
+            } catch (const std::filesystem::filesystem_error&) {
+                // If a file was opened since the check, the save has put the old ones back: try again. If none
+                // is seen open for 5 s, the reason is another one.
+                if (!error) error = std::current_exception();
+                busy = file_in_use(dir);
+                if (busy.empty() && (late || clock::now() - last_open >= std::chrono::seconds(5)))
+                    std::rethrow_exception(error);
+            }
+        }
+        if (busy.empty()) continue;
+        last_open = clock::now();
+        if (late) return busy;
+        if (!told) waiting(busy);
+        told = true;
+    }
+#else
+    save();
+    return {};
+#endif
+}
+
 static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params,
                                 float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path,
                                 const nlohmann::json& meta_params, const PointCollections& corrections,
@@ -3061,6 +3142,19 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                                      exact_growth_output_size_for_fill(surf), offset,
                                      input_exclusions, corrected_resume, repair_cells, working_repair_cells);
     };
+    std::chrono::milliseconds snapshot_patience{5000};
+    auto take_snapshot = [&](const std::string& progress = {}) {
+        const std::unique_ptr<QuadSurface> surf(create_surface_from_state());
+        // A snapshot that cannot be written is no reason to end the trace.
+        const auto busy = save_when_closed(tgt_path, snapshot_patience, [&] { surf->save(tgt_path, true); });
+        // While a file stays open, only the first snapshot waits for so long.
+        snapshot_patience = std::chrono::milliseconds(busy.empty() ? 5000 : 1000);
+        if (busy.empty())
+            std::cout << "saved snapshot in " << tgt_path << progress << std::endl;
+        else
+            std::cerr << "snapshot of generation " << surf->meta["max_gen"] << " skipped: " << busy.filename().string()
+                      << " is open in another program" << std::endl;
+    };
 
     cv::Vec3f vx = {1,0,0};
     cv::Vec3f vy = {0,1,0};
@@ -3322,10 +3416,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             // }
 
             if (!tgt_path.empty() && snapshot_interval > 0 && snapshot_allowed()) {
-                QuadSurface* surf = create_surface_from_state();
-                surf->save(tgt_path, true);
-                delete surf;
-                std::cout << "saved snapshot in " << tgt_path << std::endl;
+                take_snapshot();
             }
         }
 
@@ -3640,10 +3731,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     #pragma omp critical
                     {
                         if (!guided && snapshot_interval > 0 && !tgt_path.empty() && inpaint_count % snapshot_interval == 0 && snapshot_allowed()) {
-                            QuadSurface* surf = create_surface_from_state();
-                            surf->save(tgt_path, true);
-                            delete surf;
-                            std::cout << "saved snapshot in " << tgt_path << " (" << inpaint_count << "+" << inpaint_skip << "/" << contours.size() << ")" << std::endl;
+                            take_snapshot(" (" + std::to_string(inpaint_count) + "+" + std::to_string(inpaint_skip) + "/" + std::to_string(contours.size()) + ")");
                         }
                     }
 
@@ -3658,9 +3746,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             // A guided inpaint snapshot waits for the worker wave and its read
             // checks to complete.
             if (guided && snapshot_interval > 0 && !tgt_path.empty() && inpaint_count > 0 && snapshot_allowed()) {
-                std::unique_ptr<QuadSurface> surf(create_surface_from_state());
-                surf->save(tgt_path, true);
-                std::cout << "saved snapshot in " << tgt_path << " (" << inpaint_count << "+" << inpaint_skip << "/" << contours.size() << ")" << std::endl;
+                take_snapshot(" (" + std::to_string(inpaint_count) + "+" + std::to_string(inpaint_skip) + "/" + std::to_string(contours.size()) + ")");
             }
         }
     }
@@ -4219,10 +4305,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         timer_gen.unit_string = "vx^2";
 
         if (!tgt_path.empty() && snapshot_interval > 0 && generation % snapshot_interval == 0 && snapshot_allowed()) {
-            QuadSurface* surf = create_surface_from_state();
-            surf->save(tgt_path, true);
-            delete surf;
-            std::cout << "saved snapshot in " << tgt_path << std::endl;
+            take_snapshot();
         }
 
     }  // end while fringe is non-empty

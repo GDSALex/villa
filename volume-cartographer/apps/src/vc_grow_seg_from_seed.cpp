@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <exception>
@@ -1543,17 +1544,22 @@ static int run_main(int argc, char *argv[])
     // directory beside it, and a result the area cutoff rejects leaves it untouched.
     const bool target_preexisting = !store && !seg_dir.empty() && std::filesystem::exists(seg_dir);
     std::filesystem::path staging_dir;
-    if (target_preexisting && params.value("snapshot-interval", 0) > 0) {
+    auto claim_staging = [&] {
         std::filesystem::path base = seg_dir.lexically_normal();
         if (base.filename().empty()) {
             base = base.parent_path();
         }
         // Claim a new directory so siblings and other runs' snapshots are never overwritten or removed.
         std::random_device rd;
+        std::filesystem::path dir;
         do {
-            staging_dir = base;
-            staging_dir += ".tracing-" + std::to_string(rd());
-        } while (!std::filesystem::create_directory(staging_dir));
+            dir = base;
+            dir += ".tracing-" + std::to_string(rd());
+        } while (!std::filesystem::create_directory(dir));
+        return dir;
+    };
+    if (target_preexisting && params.value("snapshot-interval", 0) > 0) {
+        staging_dir = claim_staging();
         std::cout << "snapshots go to " << staging_dir << " until the trace is accepted" << std::endl;
     }
     auto remove_staging = [&] {
@@ -1620,8 +1626,33 @@ static int run_main(int argc, char *argv[])
     }
 
     std::cout << "saving " << seg_dir.string() << std::endl;
-    surf->saveAsNew(seg_dir, true);
-    surf->path = seg_dir;
+    int status = EXIT_SUCCESS;
+    try {
+        const auto busy = save_when_closed(seg_dir, std::chrono::seconds(60), [&] { surf->saveAsNew(seg_dir, true); },
+            [](const std::filesystem::path& file) {
+                std::cout << "waiting up to 60 s to save: close " << file.filename().string()
+                          << ", which is open in another program" << std::endl;
+            });
+        if (!busy.empty()) throw std::runtime_error(busy.filename().string() + " is open in another program");
+    } catch (const std::exception& e) {
+        // The target keeps what it had. Never lose the finished surface: it goes beside the target.
+        std::cerr << "ERROR: vc_grow_seg_from_seed: could not save in " << seg_dir.string() << ": " << e.what() << std::endl;
+        status = EXIT_FAILURE;
+        std::filesystem::path dir;
+        try {
+            dir = claim_staging();
+            surf->saveAsNew(dir, true);
+            std::cerr << "the finished surface is in " << dir.string() << std::endl;
+        } catch (const std::exception& save_error) {
+            std::cerr << "the finished surface could not be saved beside it: " << save_error.what() << std::endl;
+            std::error_code ec;
+            if (!dir.empty()) std::filesystem::remove_all(dir, ec);
+            if (!staging_dir.empty()) {
+                std::cerr << "snapshots of this trace are in " << staging_dir.string() << std::endl;
+                staging_dir.clear();
+            }
+        }
+    }
     remove_staging();
 
     delete surf;
@@ -1636,8 +1667,8 @@ static int run_main(int argc, char *argv[])
     // finish. Same approach as VC3D's own main().
     std::cout.flush();
     std::cerr.flush();
-    std::_Exit(EXIT_SUCCESS);
+    std::_Exit(status);
 #else
-    return EXIT_SUCCESS;
+    return status;
 #endif
 }

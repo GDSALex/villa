@@ -136,6 +136,9 @@ public:
         if (!file_) throw std::runtime_error("truncated shard payload");
     }
 
+    // Windows does not replace or remove a file that is still open here.
+    void close() { file_.close(); }
+
     std::vector<std::uint8_t> index;
     std::uint64_t total = 0;
 

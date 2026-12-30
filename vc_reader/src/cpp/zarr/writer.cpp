@@ -324,6 +324,7 @@ struct Writer::Impl {
         }
         if (!stores && !existed) return false;
         if (!remaining) {
+            previous.close();
             fs::remove(file);
             return true;
         }
@@ -350,6 +351,7 @@ struct Writer::Impl {
                 putLittle(index.data() + index.size() - 4, crc32c(index.data(), index.size() - 4), 4);
             if (!layout.indexEnd) out.seekp(0);
             out.write(reinterpret_cast<const char*>(index.data()), std::streamsize(index.size()));
+            previous.close();
         });
         return existed;
     }

@@ -647,7 +647,7 @@ static void packbitsFilter(const fs::path& root)
                 writer.writeRegion({0, 0, 0}, {2, 5, 3}, data.data());
                 require(read(writer.reader(), {0, 0, 0}, {2, 5, 3}, 1) == data, "packbits round trip");
                 vcr::zarr::OpenOptions open;
-                auto opened = vcr::zarr::openArray(path, open);
+                auto opened = vcr::zarr::openArray(path.string(), open);
                 require(read(*opened.array, {0, 0, 0}, {2, 5, 3}, 1) == data, "packbits read through a new array");
                 auto like = vcr::zarr::createOptionsLike(writer.meta());
                 require(like.packbits, "createOptionsLike keeps packbits");
